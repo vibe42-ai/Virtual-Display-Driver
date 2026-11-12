@@ -1,0 +1,76 @@
+;
+; Vibe42Display.inf
+;
+; Derived from the IddSampleDriver INF in microsoft/Windows-driver-samples (MS-PL), modified by Vibe42, LLC.
+;
+
+[Version]
+PnpLockdown=1
+Signature="$Windows NT$"
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Class=Display
+ClassVer=2.0
+Provider=%ManufacturerName%
+CatalogFile=Vibe42Display.cat
+DriverVer=
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64.10.0...18362
+
+[Standard.NTamd64.10.0...18362]
+%DeviceName%=Vibe42Display_Install, Root\Vibe42Display
+
+[SourceDisksFiles]
+Vibe42Display.dll=1
+
+[SourceDisksNames]
+1=%DiskName%
+
+; =================== UMDF Device ==================================
+
+[Vibe42Display_Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=UMDriverCopy
+
+[Vibe42Display_Install.NT.hw]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg=Vibe42Display_HardwareDeviceSettings
+
+[Vibe42Display_HardwareDeviceSettings]
+HKR,,"UpperFilters",%REG_MULTI_SZ%,"IndirectKmd"
+HKR,"WUDF","DeviceGroupId",%REG_SZ%,"Vibe42DisplayGroup"
+HKR,,"Security",,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,,"DeviceCharacteristics",%REG_DWORD%,0x100
+
+[Vibe42Display_Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[Vibe42Display_Install.NT.Wdf]
+UmdfService=Vibe42Display,Vibe42Display_UmdfInstall
+UmdfServiceOrder=Vibe42Display
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+
+[Vibe42Display_UmdfInstall]
+UmdfLibraryVersion=$UMDFVERSION$
+ServiceBinary=%13%\Vibe42Display.dll
+UmdfExtensions=IddCx0102
+
+[DestinationDirs]
+UMDriverCopy=13
+
+[UMDriverCopy]
+Vibe42Display.dll
+
+; =================== Generic ==================================
+
+[Strings]
+ManufacturerName="Vibe42, LLC"
+DiskName="Vibe42 Display Installation Disk"
+DeviceName="Vibe42 Display"
+
+REG_MULTI_SZ=0x00010000
+REG_SZ=0x00000000
+REG_DWORD=0x00010001
