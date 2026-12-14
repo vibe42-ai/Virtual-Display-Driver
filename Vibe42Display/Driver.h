@@ -3,7 +3,7 @@
 Copyright (c) Microsoft Corporation
 
 Modified by Vibe42, LLC: derived from the IndirectDisplay sample (IddSampleDriver) in
-microsoft/Windows-driver-samples. Single monitor, plugged and unplugged over a device interface,
+microsoft/Windows-driver-samples. Two monitors, plugged and unplugged over a device interface,
 no C++ exceptions, swap-chain handling patches ported from Virtual Display Driver (MttVDD).
 
 Environment:
@@ -75,6 +75,13 @@ namespace Vibe42
         Microsoft::WRL::Wrappers::Event m_hTerminateEvent;
     };
 
+    enum MonitorIndex : UINT
+    {
+        MainMonitor = 0,
+        CustodyMonitor = 1,
+        MonitorCount = 2,
+    };
+
     class IndirectDeviceContext
     {
     public:
@@ -84,18 +91,20 @@ namespace Vibe42
         void InitAdapter();
         void FinishInit(IDDCX_ADAPTER AdapterObject, NTSTATUS AdapterInitStatus);
 
-        NTSTATUS PlugMonitor();
-        NTSTATUS UnplugMonitor();
+        NTSTATUS PlugMainMonitor();
+        NTSTATUS PlugCustodyMonitor(const VIBE42_DISPLAY_CUSTODY& Custody);
+        NTSTATUS UnplugMonitor(MonitorIndex Index);
         VIBE42_DISPLAY_STATE QueryState();
 
         HRESULT GetOrCreateDevice(LUID RenderAdapterLuid, Microsoft::WRL::ComPtr<ID3D11Device>& Device);
 
     private:
-        NTSTATUS CreateMonitorLocked();
+        NTSTATUS PlugMonitor(MonitorIndex Index, const BYTE* pEdid, const GUID& ContainerId, SIZE CustodySize);
+        NTSTATUS CreateMonitorLocked(MonitorIndex Index, const BYTE* pEdid, const GUID& ContainerId, SIZE CustodySize);
 
         WDFDEVICE m_WdfDevice;
         IDDCX_ADAPTER m_Adapter;
-        IDDCX_MONITOR m_Monitor;
+        IDDCX_MONITOR m_Monitors[MonitorCount];
         bool m_AdapterReady;
         SRWLOCK m_MonitorLock;
 
@@ -106,11 +115,14 @@ namespace Vibe42
     class IndirectMonitorContext
     {
     public:
-        IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor, _In_ IndirectDeviceContext* DeviceContext);
+        IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor, _In_ IndirectDeviceContext* DeviceContext, SIZE CustodySize);
         ~IndirectMonitorContext();
 
         void AssignSwapChain(IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
         void UnassignSwapChain();
+
+        // Empty for the main monitor.
+        const SIZE CustodySize;
 
     private:
         IDDCX_MONITOR m_Monitor;

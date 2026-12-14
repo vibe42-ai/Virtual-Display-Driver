@@ -4,8 +4,8 @@ Copyright (c) Microsoft Corporation
 
 Modified by Vibe42, LLC: derived from the IndirectDisplay sample (IddSampleDriver) in
 microsoft/Windows-driver-samples. Changes:
-    * one monitor with a fixed EDID, created by IOCTL_VIBE42_DISPLAY_PLUG and removed by
-      IOCTL_VIBE42_DISPLAY_UNPLUG on the GUID_DEVINTERFACE_VIBE42_DISPLAY interface;
+    * two monitors, plugged and unplugged by requests on the GUID_DEVINTERFACE_VIBE42_DISPLAY interface: a main one
+      with a fixed EDID, and a custody one whose size and identity come with the request;
     * the swap-chain loop waits on both the new-frame and the terminate event, retries
       DXGI_ERROR_ACCESS_LOST with backoff, reuses the D3D device per render adapter LUID and
       deletes the swap chain when no device can be created (ported from Virtual Display Driver, MIT);
@@ -30,7 +30,10 @@ using namespace Microsoft::WRL;
 static_assert(IOCTL_VIBE42_DISPLAY_GET_STATE == 0xA0426000, "GET_STATE code mismatch");
 static_assert(IOCTL_VIBE42_DISPLAY_PLUG == 0xA042A004, "PLUG code mismatch");
 static_assert(IOCTL_VIBE42_DISPLAY_UNPLUG == 0xA042A008, "UNPLUG code mismatch");
+static_assert(IOCTL_VIBE42_DISPLAY_PLUG_CUSTODY == 0xA042A00C, "PLUG_CUSTODY code mismatch");
+static_assert(IOCTL_VIBE42_DISPLAY_UNPLUG_CUSTODY == 0xA042A010, "UNPLUG_CUSTODY code mismatch");
 static_assert(sizeof(VIBE42_DISPLAY_STATE) == 8, "state must be 8 bytes");
+static_assert(sizeof(VIBE42_DISPLAY_CUSTODY) == 20, "custody request must be 20 bytes");
 
 namespace
 {
@@ -54,6 +57,11 @@ namespace
     // {4c42062a-7c7f-48ed-98e3-6dca0f47bd3d}
     constexpr GUID s_MonitorContainerId =
         { 0x4c42062a, 0x7c7f, 0x48ed, { 0x98, 0xe3, 0x6d, 0xca, 0x0f, 0x47, 0xbd, 0x3d } };
+
+    // Data1 is replaced by the serial number, so that every identity is a separate physical device to the OS.
+    // {00000000-2b8e-4f1b-9d5a-61c7e0a4d92f}
+    constexpr GUID s_CustodyContainerId =
+        { 0x00000000, 0x2b8e, 0x4f1b, { 0x9d, 0x5a, 0x61, 0xc7, 0xe0, 0xa4, 0xd9, 0x2f } };
 
     constexpr DWORD s_AccessLostMaxRetries = 5;
     constexpr DWORD s_AccessLostMaxDelayMs = 100;
@@ -485,7 +493,7 @@ void SwapChainProcessor::RunCore()
 IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) :
     m_WdfDevice(WdfDevice),
     m_Adapter(nullptr),
-    m_Monitor(nullptr),
+    m_Monitors{},
     m_AdapterReady(false)
 {
     InitializeSRWLock(&m_MonitorLock);
@@ -509,7 +517,7 @@ void IndirectDeviceContext::InitAdapter()
     IDDCX_ADAPTER_CAPS AdapterCaps = {};
     AdapterCaps.Size = sizeof(AdapterCaps);
 
-    AdapterCaps.MaxMonitorsSupported = 1;
+    AdapterCaps.MaxMonitorsSupported = MonitorCount;
     AdapterCaps.EndPointDiagnostics.Size = sizeof(AdapterCaps.EndPointDiagnostics);
     AdapterCaps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
     AdapterCaps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
@@ -558,7 +566,7 @@ void IndirectDeviceContext::FinishInit(IDDCX_ADAPTER AdapterObject, NTSTATUS Ada
     ReleaseSRWLockExclusive(&m_MonitorLock);
 }
 
-NTSTATUS IndirectDeviceContext::CreateMonitorLocked()
+NTSTATUS IndirectDeviceContext::CreateMonitorLocked(MonitorIndex Index, const BYTE* pEdid, const GUID& ContainerId, SIZE CustodySize)
 {
     WDF_OBJECT_ATTRIBUTES Attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attr, IndirectMonitorContextWrapper);
@@ -574,15 +582,14 @@ NTSTATUS IndirectDeviceContext::CreateMonitorLocked()
     IDDCX_MONITOR_INFO MonitorInfo = {};
     MonitorInfo.Size = sizeof(MonitorInfo);
     MonitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
-    MonitorInfo.ConnectorIndex = 0;
+    MonitorInfo.ConnectorIndex = Index;
 
     MonitorInfo.MonitorDescription.Size = sizeof(MonitorInfo.MonitorDescription);
     MonitorInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
     MonitorInfo.MonitorDescription.DataSize = Vibe42Edid::BlockSize;
-    MonitorInfo.MonitorDescription.pData = const_cast<BYTE*>(Vibe42Edid::Value.Data);
+    MonitorInfo.MonitorDescription.pData = const_cast<BYTE*>(pEdid);
 
-    // A stable container ID and EDID serial let the OS topology database remember this monitor.
-    MonitorInfo.MonitorContainerId = s_MonitorContainerId;
+    MonitorInfo.MonitorContainerId = ContainerId;
 
     IDARG_IN_MONITORCREATE MonitorCreate = {};
     MonitorCreate.ObjectAttributes = &Attr;
@@ -602,7 +609,7 @@ NTSTATUS IndirectDeviceContext::CreateMonitorLocked()
         return STATUS_INTERNAL_ERROR;
     }
 
-    pWrapper->pContext = new (std::nothrow) IndirectMonitorContext(MonitorCreateOut.MonitorObject, this);
+    pWrapper->pContext = new (std::nothrow) IndirectMonitorContext(MonitorCreateOut.MonitorObject, this, CustodySize);
     if (!pWrapper->pContext)
     {
         WdfObjectDelete(MonitorCreateOut.MonitorObject);
@@ -617,11 +624,31 @@ NTSTATUS IndirectDeviceContext::CreateMonitorLocked()
         return Status;
     }
 
-    m_Monitor = MonitorCreateOut.MonitorObject;
+    m_Monitors[Index] = MonitorCreateOut.MonitorObject;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS IndirectDeviceContext::PlugMonitor()
+NTSTATUS IndirectDeviceContext::PlugMainMonitor()
+{
+    // A stable container ID and EDID serial let the OS topology database remember this monitor.
+    return PlugMonitor(MainMonitor, Vibe42Edid::Value.Data, s_MonitorContainerId, SIZE{});
+}
+
+NTSTATUS IndirectDeviceContext::PlugCustodyMonitor(const VIBE42_DISPLAY_CUSTODY& Custody)
+{
+    if (!Vibe42Edid::IsValidCustody(Custody))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const Vibe42Edid::Block Edid = Vibe42Edid::MakeCustody(Custody);
+    GUID ContainerId = s_CustodyContainerId;
+    ContainerId.Data1 = Custody.SerialNumber;
+    const SIZE Size = { static_cast<LONG>(Custody.Width), static_cast<LONG>(Custody.Height) };
+    return PlugMonitor(CustodyMonitor, Edid.Data, ContainerId, Size);
+}
+
+NTSTATUS IndirectDeviceContext::PlugMonitor(MonitorIndex Index, const BYTE* pEdid, const GUID& ContainerId, SIZE CustodySize)
 {
     NTSTATUS Status;
 
@@ -630,20 +657,20 @@ NTSTATUS IndirectDeviceContext::PlugMonitor()
     {
         Status = STATUS_DEVICE_NOT_READY;
     }
-    else if (m_Monitor)
+    else if (m_Monitors[Index])
     {
         Status = STATUS_SUCCESS;
     }
     else
     {
-        Status = CreateMonitorLocked();
+        Status = CreateMonitorLocked(Index, pEdid, ContainerId, CustodySize);
     }
     ReleaseSRWLockExclusive(&m_MonitorLock);
 
     return Status;
 }
 
-NTSTATUS IndirectDeviceContext::UnplugMonitor()
+NTSTATUS IndirectDeviceContext::UnplugMonitor(MonitorIndex Index)
 {
     NTSTATUS Status;
 
@@ -652,16 +679,16 @@ NTSTATUS IndirectDeviceContext::UnplugMonitor()
     {
         Status = STATUS_DEVICE_NOT_READY;
     }
-    else if (!m_Monitor)
+    else if (!m_Monitors[Index])
     {
         Status = STATUS_SUCCESS;
     }
     else
     {
-        Status = IddCxMonitorDeparture(m_Monitor);
+        Status = IddCxMonitorDeparture(m_Monitors[Index]);
         if (NT_SUCCESS(Status))
         {
-            m_Monitor = nullptr;
+            m_Monitors[Index] = nullptr;
         }
     }
     ReleaseSRWLockExclusive(&m_MonitorLock);
@@ -673,15 +700,20 @@ VIBE42_DISPLAY_STATE IndirectDeviceContext::QueryState()
 {
     VIBE42_DISPLAY_STATE State = {};
     State.ProtocolVersion = VIBE42_DISPLAY_PROTOCOL_VERSION;
+    State.Flags = VIBE42_DISPLAY_STATE_CUSTODY;
 
     AcquireSRWLockShared(&m_MonitorLock);
     if (m_AdapterReady)
     {
         State.Flags |= VIBE42_DISPLAY_STATE_ADAPTER_READY;
     }
-    if (m_Monitor)
+    if (m_Monitors[MainMonitor])
     {
         State.Flags |= VIBE42_DISPLAY_STATE_PLUGGED;
+    }
+    if (m_Monitors[CustodyMonitor])
+    {
+        State.Flags |= VIBE42_DISPLAY_STATE_CUSTODY_PLUGGED;
     }
     ReleaseSRWLockShared(&m_MonitorLock);
 
@@ -710,7 +742,8 @@ HRESULT IndirectDeviceContext::GetOrCreateDevice(LUID RenderAdapterLuid, ComPtr<
 
 #pragma region IndirectMonitorContext
 
-IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor, _In_ IndirectDeviceContext* DeviceContext) :
+IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor, _In_ IndirectDeviceContext* DeviceContext, SIZE CustodySize) :
+    CustodySize(CustodySize),
     m_Monitor(Monitor),
     m_DeviceContext(DeviceContext),
     m_ProcessingThread(nullptr)
@@ -807,8 +840,34 @@ VOID Vibe42DisplayIoDeviceControl(
         BytesReturned = sizeof(State);
         break;
     }
+    case IOCTL_VIBE42_DISPLAY_PLUG_CUSTODY:
+    {
+        if (InputBufferLength != sizeof(VIBE42_DISPLAY_CUSTODY) || OutputBufferLength != 0)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (!pContext)
+        {
+            Status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+
+        PVOID pInput = nullptr;
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(VIBE42_DISPLAY_CUSTODY), &pInput, nullptr);
+        if (!NT_SUCCESS(Status))
+        {
+            break;
+        }
+
+        VIBE42_DISPLAY_CUSTODY Custody = {};
+        memcpy(&Custody, pInput, sizeof(Custody));
+        Status = pContext->PlugCustodyMonitor(Custody);
+        break;
+    }
     case IOCTL_VIBE42_DISPLAY_PLUG:
     case IOCTL_VIBE42_DISPLAY_UNPLUG:
+    case IOCTL_VIBE42_DISPLAY_UNPLUG_CUSTODY:
     {
         if (InputBufferLength != 0 || OutputBufferLength != 0)
         {
@@ -821,7 +880,14 @@ VOID Vibe42DisplayIoDeviceControl(
             break;
         }
 
-        Status = IoControlCode == IOCTL_VIBE42_DISPLAY_PLUG ? pContext->PlugMonitor() : pContext->UnplugMonitor();
+        if (IoControlCode == IOCTL_VIBE42_DISPLAY_PLUG)
+        {
+            Status = pContext->PlugMainMonitor();
+        }
+        else
+        {
+            Status = pContext->UnplugMonitor(IoControlCode == IOCTL_VIBE42_DISPLAY_UNPLUG ? MainMonitor : CustodyMonitor);
+        }
         break;
     }
     default:
@@ -857,20 +923,39 @@ NTSTATUS Vibe42DisplayAdapterCommitModes(IDDCX_ADAPTER AdapterObject, const IDAR
 _Use_decl_annotations_
 NTSTATUS Vibe42DisplayParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* pInArgs, IDARG_OUT_PARSEMONITORDESCRIPTION* pOutArgs)
 {
-    pOutArgs->MonitorModeBufferOutputCount = ARRAYSIZE(s_Modes);
+    if (pInArgs->MonitorDescription.Type != IDDCX_MONITOR_DESCRIPTION_TYPE_EDID
+        || pInArgs->MonitorDescription.DataSize != Vibe42Edid::BlockSize
+        || pInArgs->MonitorDescription.pData == nullptr)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
-    if (pInArgs->MonitorModeBufferInputCount < ARRAYSIZE(s_Modes))
+    // There is no monitor object yet, only its EDID.
+    const BYTE* pEdid = static_cast<const BYTE*>(pInArgs->MonitorDescription.pData);
+    const bool IsCustody = Vibe42Edid::ProductOf(pEdid) == Vibe42Edid::CustodyProduct;
+    if (!IsCustody && memcmp(pEdid, Vibe42Edid::Value.Data, Vibe42Edid::BlockSize) != 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const UINT ModeCount = IsCustody ? 1 : ARRAYSIZE(s_Modes);
+    pOutArgs->MonitorModeBufferOutputCount = ModeCount;
+
+    if (pInArgs->MonitorModeBufferInputCount < ModeCount)
     {
         // Return success if there was no buffer, since the caller was only asking for a count of modes
         return (pInArgs->MonitorModeBufferInputCount > 0) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
     }
 
-    if (pInArgs->MonitorDescription.Type != IDDCX_MONITOR_DESCRIPTION_TYPE_EDID
-        || pInArgs->MonitorDescription.DataSize != Vibe42Edid::BlockSize
-        || pInArgs->MonitorDescription.pData == nullptr
-        || memcmp(pInArgs->MonitorDescription.pData, Vibe42Edid::Value.Data, Vibe42Edid::BlockSize) != 0)
+    if (IsCustody)
     {
-        return STATUS_INVALID_PARAMETER;
+        pInArgs->pMonitorModes[0] = CreateIddCxMonitorMode(
+            Vibe42Edid::WidthOf(pEdid),
+            Vibe42Edid::HeightOf(pEdid),
+            Vibe42Edid::RefreshRate,
+            IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR);
+        pOutArgs->PreferredMonitorModeIdx = 0;
+        return STATUS_SUCCESS;
     }
 
     for (DWORD ModeIndex = 0; ModeIndex < ARRAYSIZE(s_Modes); ModeIndex++)
@@ -920,7 +1005,19 @@ NTSTATUS Vibe42DisplayMonitorGetDefaultModes(IDDCX_MONITOR MonitorObject, const 
 _Use_decl_annotations_
 NTSTATUS Vibe42DisplayMonitorQueryModes(IDDCX_MONITOR MonitorObject, const IDARG_IN_QUERYTARGETMODES* pInArgs, IDARG_OUT_QUERYTARGETMODES* pOutArgs)
 {
-    UNREFERENCED_PARAMETER(MonitorObject);
+    auto* pContext = GetMonitorContext(MonitorObject);
+    if (pContext && pContext->CustodySize.cx != 0)
+    {
+        pOutArgs->TargetModeBufferOutputCount = 1;
+        if (pInArgs->TargetModeBufferInputCount >= 1)
+        {
+            pInArgs->pTargetModes[0] = CreateIddCxTargetMode(
+                pContext->CustodySize.cx,
+                pContext->CustodySize.cy,
+                Vibe42Edid::RefreshRate);
+        }
+        return STATUS_SUCCESS;
+    }
 
     // The OS reports the intersection of monitor modes with these target modes.
     pOutArgs->TargetModeBufferOutputCount = ARRAYSIZE(s_Modes);
